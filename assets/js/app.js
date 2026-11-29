@@ -27,7 +27,8 @@ let appState = {
   bleDevice: null,
   bleChar: null,
   qrScanner: null,
-  qrMode: 'CLAIM'
+  qrMode: 'CLAIM',
+  lastNotifiedAlertSignature: ''
 };
 
 const TAB_TITLES = {
@@ -551,39 +552,63 @@ async function connectBleProvisioning() {
   }
 }
 
+function buildBleSettingsPayload(includeWifi = true) {
+  const ssid = includeWifi ? (document.getElementById('bleWifiSsidInput')?.value.trim() || '') : '';
+  const pass = includeWifi ? (document.getElementById('bleWifiPassInput')?.value || '') : '';
+  const srv  = document.getElementById('bleServerUrlInput')?.value.trim() || (window.SECBOX_CONFIG?.serverBaseUrl || '');
+
+  const rawCode = document.getElementById('setDeviceCode')?.value.trim()
+    || document.getElementById('createDevCodeInput')?.value.trim()
+    || (appState.device?.code || 'BOX-01');
+  const codeOnly = rawCode.split('|')[0].trim().toUpperCase();
+
+  const apiKey = document.getElementById('setDeviceApiKey')?.value.trim()
+    || appState.lastClaimedApiKey
+    || (appState.device?.api_key || '');
+
+  const doorTimeoutSec = Number(document.getElementById('setDoorTimeoutSec')?.value || appState.device?.door_timeout_sec || 30);
+  const autoLockSec    = Number(document.getElementById('setAutoLockSec')?.value || appState.device?.auto_lock_sec || 10);
+  const maxPinAttempts = Number(document.getElementById('setMaxPinAttempts')?.value || appState.device?.max_pin_attempts || 3);
+  const tempThreshold  = Number(document.getElementById('setTempThreshold')?.value || appState.device?.temp_threshold || 35);
+  const humThreshold   = Number(document.getElementById('setHumThreshold')?.value || appState.device?.humidity_threshold || 80);
+
+  const payloadObj = {
+    code: codeOnly,
+    door_timeout_sec: doorTimeoutSec,
+    auto_lock_sec: autoLockSec,
+    max_pin_attempts: maxPinAttempts,
+    temp_threshold: tempThreshold,
+    humidity_threshold: humThreshold
+  };
+
+  if (ssid) {
+    payloadObj.ssid = ssid;
+    payloadObj.pass = pass;
+  }
+  if (apiKey) {
+    payloadObj.key = apiKey;
+  }
+  if (srv) {
+    payloadObj.srv = srv;
+  }
+  return payloadObj;
+}
+
 async function sendWifiViaBle() {
   if (!appState.bleChar) {
     showToast('Sambungkan Bluetooth ke ESP32 terlebih dahulu (Klik tombol Cari & Sambungkan Bluetooth).', 'warning');
     return;
   }
 
-  const ssid = document.getElementById('bleWifiSsidInput')?.value.trim() || '';
-  const pass = document.getElementById('bleWifiPassInput')?.value || '';
-  const rawCode = document.getElementById('createDevCodeInput')?.value.trim() || (appState.device?.code || 'BOX-01');
-  const codeOnly = rawCode.split('|')[0].trim().toUpperCase();
-  const apiKey = appState.lastClaimedApiKey || (appState.device?.api_key || '');
-
-  if (!ssid) {
-    showToast('Masukkan Nama Wi-Fi (SSID) terlebih dahulu.', 'error');
-    return;
-  }
-
-  const payloadObj = {
-    ssid: ssid,
-    pass: pass,
-    code: codeOnly
-  };
-  if (apiKey) {
-    payloadObj.key = apiKey;
-  }
+  const payloadObj = buildBleSettingsPayload(true);
 
   try {
     const encoder = new TextEncoder();
     const dataBytes = encoder.encode(JSON.stringify(payloadObj));
     await appState.bleChar.writeValue(dataBytes);
-    showToast(`Konfigurasi Wi-Fi "${ssid}" berhasil dikirim ke memori NVS ESP32 via Bluetooth!`, 'check_circle');
+    showToast(`Pengaturan Box (${payloadObj.code}) berhasil dikirim ke memori NVS ESP32 via Bluetooth!`, 'check_circle');
   } catch (err) {
-    showToast('Gagal mengirim data Wi-Fi lewat Bluetooth: ' + (err.message || 'Error'), 'error');
+    showToast('Gagal mengirim data ke ESP32 lewat Bluetooth: ' + (err.message || 'Error'), 'error');
   }
 }
 
@@ -748,7 +773,26 @@ function renderHeaderAndCards() {
 function renderAlertsUI() {
   const alerts = appState.alerts || [];
   const d = appState.device;
-  const activeAlerts = alerts.filter(a => a.status === 'ACTIVE');
+  const isBuzzerRinging = Boolean(d && d.online && (d.buzzer_active || d.door_alarm || d.security_alarm || d.vibration_alarm));
+  const activeAlerts = isBuzzerRinging ? alerts.filter(a => a.status === 'ACTIVE') : [];
+
+  // Notifikasi popup (toast) otomatis ketika buzzer ESP32 mulai berbunyi berdasarkan penyebabnya
+  if (isBuzzerRinging && activeAlerts.length > 0) {
+    const topAlert = activeAlerts[0];
+    const sig = `${d.id}:${topAlert.id}:${topAlert.alert_type}`;
+    if (appState.lastNotifiedAlertSignature !== sig) {
+      appState.lastNotifiedAlertSignature = sig;
+      showToast(`${topAlert.title} — ${topAlert.description}`, 'notifications_active');
+    }
+  } else if (!isBuzzerRinging) {
+    appState.lastNotifiedAlertSignature = '';
+  }
+
+  // Tombol "Matikan Alarm & Reset Semua" di tab Riwayat & Log hanya muncul saat buzzer sedang berbunyi
+  const btnResolveAllLogs = document.getElementById('btnResolveAllLogsTab');
+  if (btnResolveAllLogs) {
+    btnResolveAllLogs.classList.toggle('hidden', !(window.SECBOX_CONFIG.isAdmin && isBuzzerRinging));
+  }
 
   // Sidebar badge
   const sbBadge = document.getElementById('sidebarAlertBadge');
@@ -764,49 +808,52 @@ function renderAlertsUI() {
   // Dashboard Alert Count Badge
   const dashBadge = document.getElementById('dashboardAlertCountBadge');
   if (dashBadge) {
-    dashBadge.textContent = `${activeAlerts.length} Aktif`;
-    dashBadge.className = activeAlerts.length > 0
+    dashBadge.textContent = isBuzzerRinging && activeAlerts.length > 0 ? `${activeAlerts.length} Buzzer Aktif` : 'Buzzer Mati (Aman)';
+    dashBadge.className = isBuzzerRinging && activeAlerts.length > 0
       ? 'px-2.5 py-0.5 rounded-full bg-error-container text-on-error-container text-xs font-semibold'
       : 'px-2.5 py-0.5 rounded-full bg-surface-container text-on-surface-variant text-xs font-medium';
   }
 
-  // Global Alarm Banner
+  // Global Alarm Banner (HANYA muncul ketika buzzer ESP32 benar-benar sedang berbunyi)
   const banner = document.getElementById('globalAlarmBanner');
   const bannerText = document.getElementById('globalAlarmText');
   if (banner) {
-    if (activeAlerts.length > 0 || (d && (d.door_alarm || d.security_alarm || d.vibration_alarm))) {
+    if (isBuzzerRinging) {
       banner.classList.remove('hidden');
       if (bannerText && activeAlerts.length > 0) {
         bannerText.innerHTML = `<strong>${esc(activeAlerts[0].title)}:</strong> ${esc(activeAlerts[0].description)}`;
       } else if (bannerText && d && d.vibration_alarm) {
-        bannerText.innerHTML = `<strong>Peringatan Sensor Getaran:</strong> Terdeteksi guncangan/benturan fisik pada kotak (${esc(d.code)})!`;
+        bannerText.innerHTML = `<strong>Buzzer Berbunyi (Sensor Getaran):</strong> Terdeteksi guncangan/benturan fisik pada kotak (${esc(d.code)})!`;
+      } else if (bannerText && d && d.door_alarm) {
+        bannerText.innerHTML = `<strong>Buzzer Berbunyi (Pintu Terbuka):</strong> Pintu dibiarkan terbuka melewati batas ${Number(d.door_timeout_sec || 30)} detik!`;
+      } else if (bannerText && d && d.security_alarm) {
+        bannerText.innerHTML = `<strong>Buzzer Berbunyi (Keamanan PIN):</strong> Salah input PIN berulang atau alarm diaktifkan pada ${esc(d.code)}!`;
       }
     } else {
       banner.classList.add('hidden');
     }
   }
 
-  // Dashboard Recent Alerts
+  // Dashboard Recent Alerts (HANYA menampilkan notifikasi ketika buzzer sedang berbunyi)
   const dashAlerts = document.getElementById('dashboardRecentAlerts');
   if (dashAlerts) {
-    if (alerts.length === 0) {
-      dashAlerts.innerHTML = `<div class="py-6 text-center text-xs text-on-surface-variant">Tidak ada peringatan keamanan. Sistem aman.</div>`;
+    if (!isBuzzerRinging || activeAlerts.length === 0) {
+      dashAlerts.innerHTML = `<div class="py-6 text-center text-xs text-on-surface-variant">Tidak ada notifikasi aktif. Buzzer sedang tidak berbunyi &amp; sistem aman.</div>`;
     } else {
-      dashAlerts.innerHTML = alerts.slice(0, 4).map(a => {
-        const isActive = a.status === 'ACTIVE';
+      dashAlerts.innerHTML = activeAlerts.map(a => {
         return `
-          <div class="p-3.5 rounded-xl ${isActive ? 'bg-error-container/60 text-on-error-container' : 'bg-surface-container-low text-on-surface'} flex items-start justify-between gap-3">
+          <div class="p-3.5 rounded-xl bg-error-container/60 text-on-error-container flex items-start justify-between gap-3">
             <div class="space-y-0.5">
               <div class="text-xs font-semibold flex items-center gap-1.5">
-                <span class="material-symbols-outlined text-[16px]">${isActive ? 'warning' : 'check_circle'}</span>
+                <span class="material-symbols-outlined text-[16px] animate-bounce">notifications_active</span>
                 <span>${esc(a.title)}</span>
               </div>
               <p class="text-[11px] opacity-85">${esc(a.description)}</p>
               <div class="text-[10px] font-mono opacity-70 pt-0.5">${esc(a.created_at)}</div>
             </div>
-            ${isActive && window.SECBOX_CONFIG.isAdmin ? `
+            ${window.SECBOX_CONFIG.isAdmin ? `
               <button type="button" onclick="resolveSingleAlert(${Number(a.id)})" class="text-[11px] font-semibold underline shrink-0">
-                Selesai
+                Matikan Buzzer
               </button>
             ` : ''}
           </div>
@@ -819,16 +866,16 @@ function renderAlertsUI() {
   const fullAlerts = document.getElementById('fullAlertLogContainer');
   if (fullAlerts) {
     if (alerts.length === 0) {
-      fullAlerts.innerHTML = `<div class="py-6 text-center text-xs text-on-surface-variant">Belum ada riwayat peringatan keamanan.</div>`;
+      fullAlerts.innerHTML = `<div class="py-6 text-center text-xs text-on-surface-variant">Belum ada riwayat notifikasi bunyi buzzer.</div>`;
     } else {
       fullAlerts.innerHTML = alerts.map(a => {
-        const isActive = a.status === 'ACTIVE';
+        const isActive = isBuzzerRinging && a.status === 'ACTIVE';
         return `
           <div class="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
               <div class="flex items-center gap-2">
                 <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold ${isActive ? 'bg-error-container text-on-error-container' : 'bg-tertiary-container text-on-tertiary-container'}">
-                  ${isActive ? 'AKTIF' : 'SELESAI'}
+                  ${isActive ? 'BUZZER BUNYI' : 'SELESAI'}
                 </span>
                 <span class="text-sm font-semibold text-on-surface">${esc(a.title)}</span>
               </div>
@@ -838,7 +885,7 @@ function renderAlertsUI() {
               <span class="text-xs font-mono text-on-surface-variant">${esc(a.created_at)}</span>
               ${isActive && window.SECBOX_CONFIG.isAdmin ? `
                 <button type="button" onclick="resolveSingleAlert(${Number(a.id)})" class="px-2.5 py-1 rounded-lg bg-surface-container-high text-on-surface text-xs font-medium">
-                  Selesaikan
+                  Matikan Buzzer
                 </button>
               ` : ''}
             </div>
@@ -1345,6 +1392,7 @@ async function submitUserModal(e) {
 /* Settings Form */
 async function saveAlarmSettings(e) {
   e.preventDefault();
+  const blePayload = buildBleSettingsPayload(false);
   const res = await postCommand({
     command: 'UPDATE_SETTINGS',
     device_name: document.getElementById('setDeviceName')?.value.trim() || 'Smart Secure Storage Box',
@@ -1358,6 +1406,13 @@ async function saveAlarmSettings(e) {
   });
   if (res && res.ok) {
     appState.settingsLoadedForDeviceId = null;
+    if (appState.bleChar) {
+      try {
+        const encoder = new TextEncoder();
+        await appState.bleChar.writeValue(encoder.encode(JSON.stringify(blePayload)));
+        showToast('Pengaturan disimpan & langsung disinkronkan ke ESP32 via Bluetooth!', 'check_circle');
+      } catch (err) {}
+    }
   }
 }
 

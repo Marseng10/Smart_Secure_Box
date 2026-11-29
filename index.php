@@ -296,7 +296,7 @@ $isAdmin     = ($ctx && $ctx['device_role'] === 'ADMIN');
                 class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-primary-container text-on-primary-container text-xs sm:text-sm font-semibold shadow-sm hover:opacity-95 transition-all"
               >
                 <span class="material-symbols-outlined text-[18px]">lock</span>
-                <span>Kunci Kotak</span>
+                <span>Tutup &amp; Kunci Box</span>
               </button>
               <button
                 type="button"
@@ -743,6 +743,75 @@ $isAdmin     = ($ctx && $ctx['device_role'] === 'ADMIN');
             </div>
           </div>
         </div>
+
+        <!-- Sinkronisasi Langsung ke ESP32 via Bluetooth (BLE) -->
+        <div class="vault-card rounded-2xl p-6 space-y-4">
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h2 class="text-lg font-heading font-semibold text-on-surface flex items-center gap-2">
+                <span class="material-symbols-outlined text-secondary text-[22px]">bluetooth_connected</span>
+                <span>Sinkronisasi Pengaturan &amp; Wi-Fi ke ESP32 via Bluetooth (BLE)</span>
+              </h2>
+              <p class="text-xs text-on-surface-variant mt-0.5">
+                Saat ESP32 Online, klik <b>Simpan Pengaturan</b> di atas akan otomatis mengirim pengaturan ke ESP32 dalam 1,5 detik via Wi-Fi. Jika ESP32 sedang Offline, ganti Wi-Fi, atau ganti IP Server/Kode Box, Anda dapat mengirim pengaturan langsung lewat Bluetooth di bawah ini.
+              </p>
+            </div>
+            <span id="bleStatusBadge" class="px-2.5 py-1 rounded-full text-[11px] font-mono font-semibold bg-surface-container text-on-surface-variant shrink-0 self-start sm:self-center">
+              Bluetooth: Belum Terhubung
+            </span>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+              <label class="text-xs font-medium text-on-surface-variant block mb-1">URL Web Server untuk ESP32 (LAN IP)</label>
+              <input
+                type="text"
+                id="bleServerUrlInput"
+                value="<?= htmlspecialchars(detect_lan_server_base_url()) ?>"
+                placeholder="http://192.168.x.x/secure-box"
+                class="w-full px-3.5 py-2.5 rounded-xl bg-surface-container-low border border-outline-variant/40 text-xs font-mono text-on-surface"
+              />
+            </div>
+            <div>
+              <label class="text-xs font-medium text-on-surface-variant block mb-1">Nama Wi-Fi / SSID (Opsional)</label>
+              <input
+                type="text"
+                id="bleWifiSsidInput"
+                placeholder="Kosongkan jika Wi-Fi tidak diubah"
+                class="w-full px-3.5 py-2.5 rounded-xl bg-surface-container-low border border-outline-variant/40 text-xs text-on-surface"
+              />
+            </div>
+            <div>
+              <label class="text-xs font-medium text-on-surface-variant block mb-1">Password Wi-Fi (Opsional)</label>
+              <input
+                type="password"
+                id="bleWifiPassInput"
+                placeholder="Password Wi-Fi"
+                class="w-full px-3.5 py-2.5 rounded-xl bg-surface-container-low border border-outline-variant/40 text-xs text-on-surface"
+              />
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-end gap-3 pt-1">
+            <button
+              type="button"
+              onclick="connectBleProvisioning()"
+              class="px-4 py-2.5 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface text-xs font-semibold border border-outline-variant/40 flex items-center gap-2"
+            >
+              <span class="material-symbols-outlined text-[18px] text-secondary">bluetooth_searching</span>
+              <span id="btnBleConnectLabel">Cari &amp; Sambungkan Bluetooth ESP32</span>
+            </button>
+
+            <button
+              type="button"
+              onclick="sendWifiViaBle()"
+              class="px-5 py-2.5 rounded-xl bg-secondary text-on-secondary text-xs font-semibold shadow-sm hover:opacity-95 flex items-center gap-1.5"
+            >
+              <span class="material-symbols-outlined text-[18px]">sync_saved_locally</span>
+              <span>Kirim Pengaturan &amp; Konfigurasi ke ESP32 via Bluetooth</span>
+            </button>
+          </div>
+        </div>
       </section>
 
       <!-- ====================================================================
@@ -906,7 +975,8 @@ $isAdmin     = ($ctx && $ctx['device_role'] === 'ADMIN');
       isAdmin: <?= $isAdmin ? 'true' : 'false' ?>,
       userId: <?= (int)$currentUser['id'] ?>,
       username: <?= json_encode($currentUser['username']) ?>,
-      fullName: <?= json_encode($currentUser['full_name']) ?>
+      fullName: <?= json_encode($currentUser['full_name']) ?>,
+      serverBaseUrl: <?= json_encode(detect_lan_server_base_url()) ?>
     };
   </script>
   <script src="assets/js/app.js"></script>

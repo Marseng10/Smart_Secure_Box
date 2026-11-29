@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS devices (
   invite_single_use TINYINT(1) NOT NULL DEFAULT 1,
   api_key VARCHAR(128) NOT NULL,
   api_key_hash CHAR(64) NOT NULL,
+  prev_code VARCHAR(40) NULL,
+  prev_api_key VARCHAR(128) NULL,
   locked TINYINT(1) NOT NULL DEFAULT 1,
   door_closed TINYINT(1) NOT NULL DEFAULT 1,
   door_open_seconds INT NOT NULL DEFAULT 0,

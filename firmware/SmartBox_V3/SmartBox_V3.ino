@@ -14,7 +14,7 @@
  * 1. Logika Pintu & 2 Servo (FasePintu):
  *    PIN benar / Emergency Unlock -> buka servo kunci -> tunda 600ms ->
  *    buka servo pintu -> otomatis menutup setelah 60 detik (peringatan 30 detik)
- *    atau saat pintu ditutup manual -> kunci kembali.
+ *    atau saat pintu ditutup manual / tombol D & # -> kunci kembali.
  * 2. Sensor Getaran SW-420 (active LOW, edge-triggered, abaikan getaran servo 2.2s).
  * 3. Deteksi buka paksa (FORCED_OPEN_OR_REED_TAMPER_ALERT) jika reed terbuka saat TERKUNCI.
  * 4. Pairing & Pengaturan Wi-Fi via Bluetooth (BLE) + Penyimpanan Permanen NVS.
@@ -27,6 +27,7 @@
 #include <cmath>
 #include <Wire.h>
 #include <WiFi.h>
+#include <ESPmDNS.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <LiquidCrystal_I2C.h>
@@ -46,7 +47,10 @@
 
 const char* DEFAULT_WIFI_SSID      = "Mahalll";
 const char* DEFAULT_WIFI_PASSWORD  = "12345678910";
-const char* DEFAULT_SERVER_BASE    = "http://10.227.161.71/secure-box";
+
+// Hostname Windows laptop untuk pencarian IP otomatis (mDNS: LAPTOP-F425032Q.local)
+const char* LAPTOP_HOSTNAME        = "LAPTOP-F425032Q";
+const char* DEFAULT_SERVER_BASE    = "http://192.168.100.33/secure-box";
 const char* DEFAULT_DEVICE_CODE    = "BOX-01";
 const char* DEFAULT_DEVICE_API_KEY = "300eb5caab196331ba736b19be3fa491114acfc1a5d4b6a1";
 
@@ -96,11 +100,16 @@ constexpr uint32_t WAKTU_PESAN_ERROR_MS         = 4000UL;
 constexpr uint32_t TELEMETRY_MS  = 1500UL;
 constexpr uint32_t WIFI_RETRY_MS = 10000UL;
 
-// Pengaturan yang dapat disinkronkan dari Web Dashboard
-uint32_t PERINGATAN_PINTU_MS = 30000UL;
-uint32_t TUTUP_OTOMATIS_MS   = 60000UL;
+// Pengaturan yang dapat disinkronkan dari Web Dashboard & disimpan ke NVS
+uint32_t PERINGATAN_PINTU_MS = 30000UL; // door_timeout_sec (default 30s)
+uint32_t AUTO_LOCK_MS        = 10000UL; // auto_lock_sec (default 10s)
+uint32_t TUTUP_OTOMATIS_MS   = 40000UL; // PERINGATAN_PINTU_MS + AUTO_LOCK_MS
 uint32_t LOCKOUT_PIN_MS      = 30000UL;
 int MAX_PIN_ATTEMPTS         = 3;
+float TEMP_THRESHOLD         = 35.0f;
+float HUM_THRESHOLD          = 80.0f;
+bool suhuAlarmMuted          = false;
+bool hasInitialSettingsSync  = false;
 
 
 // ============================================================
@@ -148,6 +157,8 @@ String activeServerBase = DEFAULT_SERVER_BASE;
 String activeDeviceCode = DEFAULT_DEVICE_CODE;
 String activeApiKey     = DEFAULT_DEVICE_API_KEY;
 bool bleWifiUpdatePending = false;
+bool mdnsStarted = false;
+uint8_t consecutiveHttpFailures = 0;
 
 String bufferPIN = "";
 String lcdSebelumnya1 = "";
@@ -172,6 +183,8 @@ uint32_t servoTerakhirBergerak = 0;
 uint8_t salahPIN = 0;
 bool keypadLockout = false;
 bool remoteSecurityAlarm = false;
+bool alarmBukaPaksa = false;
+String lastReportedBuzzerCode = "";
 uint32_t lockoutMulai = 0;
 uint32_t bunyiPendekHingga = 0;
 uint32_t alarmGetarHingga = 0;
@@ -237,18 +250,92 @@ void pushOfflineLog(const String& user, const String& action, const String& resu
   offlineLogCount++;
 }
 
+void updateBleCharacteristicInfo();
+void tampilPesanSementara(const String& a, const String& b, uint32_t durasiMs);
+
+void applyAndSaveSettingsToNVS(int dSec, int aSec, int mPin, float tTh, float hTh, bool notifyLcd) {
+  dSec = max(5, min(600, dSec));
+  aSec = max(3, min(300, aSec));
+  mPin = max(1, min(10, mPin));
+  if (tTh < 15.0f || tTh > 80.0f) tTh = 35.0f;
+  if (hTh < 20.0f || hTh > 100.0f) hTh = 80.0f;
+
+  uint32_t newPeringatanMs = (uint32_t)dSec * 1000UL;
+  uint32_t newAutoLockMs   = (uint32_t)aSec * 1000UL;
+  uint32_t newTutupMs      = newPeringatanMs + newAutoLockMs;
+
+  bool changed = (newPeringatanMs != PERINGATAN_PINTU_MS) ||
+                 (newAutoLockMs != AUTO_LOCK_MS) ||
+                 (newTutupMs != TUTUP_OTOMATIS_MS) ||
+                 (mPin != MAX_PIN_ATTEMPTS) ||
+                 (fabsf(tTh - TEMP_THRESHOLD) > 0.05f) ||
+                 (fabsf(hTh - HUM_THRESHOLD) > 0.05f);
+
+  PERINGATAN_PINTU_MS = newPeringatanMs;
+  AUTO_LOCK_MS        = newAutoLockMs;
+  TUTUP_OTOMATIS_MS   = newTutupMs;
+  MAX_PIN_ATTEMPTS    = mPin;
+  TEMP_THRESHOLD      = tTh;
+  HUM_THRESHOLD       = hTh;
+
+  if (changed) {
+    if (fabsf(tTh - TEMP_THRESHOLD) > 0.05f || fabsf(hTh - HUM_THRESHOLD) > 0.05f) {
+      suhuAlarmMuted = false;
+    }
+    prefs.begin("smartbox_cfg", false);
+    prefs.putInt("d_sec", dSec);
+    prefs.putInt("a_sec", aSec);
+    prefs.putInt("m_pin", mPin);
+    prefs.putFloat("t_th", tTh);
+    prefs.putFloat("h_th", hTh);
+    prefs.end();
+
+    updateBleCharacteristicInfo();
+
+    Serial.printf("[SETTINGS] Disinkronkan -> Door: %ds, AutoLock: %ds (Total Tutup: %ds), MaxPIN: %dx, Suhu: %.1fC, Hum: %.0f%%\n",
+                  dSec, aSec, (int)(TUTUP_OTOMATIS_MS / 1000UL), mPin, tTh, hTh);
+
+    if (notifyLcd && hasInitialSettingsSync) {
+      tampilPesanSementara("SYNC PENGATURAN", "Door:" + String(dSec) + "s Lock:" + String(aSec) + "s", 1600);
+      bunyiPendekHingga = millis() + 80UL;
+    }
+  }
+  hasInitialSettingsSync = true;
+}
+
 void loadDeviceAndWifiFromNVS() {
   prefs.begin("smartbox_cfg", true);
   activeWifiSsid   = prefs.getString("ssid", DEFAULT_WIFI_SSID);
   activeWifiPass   = prefs.getString("pass", DEFAULT_WIFI_PASSWORD);
-  activeServerBase = prefs.getString("srv", DEFAULT_SERVER_BASE);
   activeDeviceCode = prefs.getString("code", DEFAULT_DEVICE_CODE);
   activeApiKey     = prefs.getString("key", DEFAULT_DEVICE_API_KEY);
+  String savedSrv  = prefs.getString("srv", "");
+  int dSec         = prefs.getInt("d_sec", 30);
+  int aSec         = prefs.getInt("a_sec", 10);
+  int mPin         = prefs.getInt("m_pin", 3);
+  float tTh        = prefs.getFloat("t_th", 35.0f);
+  float hTh        = prefs.getFloat("h_th", 80.0f);
   prefs.end();
-  Serial.printf("[NVS] Box: %s | Wi-Fi: %s\n", activeDeviceCode.c_str(), activeWifiSsid.c_str());
+
+  activeServerBase = (savedSrv.length() > 0) ? savedSrv : String(DEFAULT_SERVER_BASE);
+
+  PERINGATAN_PINTU_MS = (uint32_t)max(5, dSec) * 1000UL;
+  AUTO_LOCK_MS        = (uint32_t)max(3, aSec) * 1000UL;
+  TUTUP_OTOMATIS_MS   = PERINGATAN_PINTU_MS + AUTO_LOCK_MS;
+  MAX_PIN_ATTEMPTS    = max(1, mPin);
+  TEMP_THRESHOLD      = tTh;
+  HUM_THRESHOLD       = hTh;
+
+  Serial.printf("[NVS] Box: %s | Wi-Fi: %s | Server: %s | Door: %ds | AutoLock: %ds | MaxPIN: %dx\n",
+                activeDeviceCode.c_str(),
+                activeWifiSsid.c_str(),
+                activeServerBase.c_str(),
+                (int)(PERINGATAN_PINTU_MS / 1000UL),
+                (int)(AUTO_LOCK_MS / 1000UL),
+                MAX_PIN_ATTEMPTS);
 }
 
-void saveDeviceAndWifiToNVS(const String& ssid, const String& pass, const String& code, const String& key) {
+void saveDeviceAndWifiToNVS(const String& ssid, const String& pass, const String& code, const String& key, const String& srv) {
   prefs.begin("smartbox_cfg", false);
   if (ssid.length() > 0) {
     prefs.putString("ssid", ssid);
@@ -264,7 +351,16 @@ void saveDeviceAndWifiToNVS(const String& ssid, const String& pass, const String
     prefs.putString("key", key);
     activeApiKey = key;
   }
+  if (srv.length() > 0) {
+    String cleanSrv = srv;
+    while (cleanSrv.endsWith("/")) {
+      cleanSrv.remove(cleanSrv.length() - 1);
+    }
+    prefs.putString("srv", cleanSrv);
+    activeServerBase = cleanSrv;
+  }
   prefs.end();
+  updateBleCharacteristicInfo();
 }
 
 String computePinSha256(const String& pin) {
@@ -354,6 +450,20 @@ void tampilPesanSementara(const String& a, const String& b, uint32_t durasiMs) {
 // 8. BLUETOOTH LOW ENERGY (BLE) UNTUK PAIRING & SET WIFI DARI WEB
 // ============================================================
 
+void updateBleCharacteristicInfo() {
+  if (!pBleCharacteristic) return;
+  JsonDocument infoDoc;
+  infoDoc["code"]             = activeDeviceCode;
+  infoDoc["ssid"]             = activeWifiSsid;
+  infoDoc["srv"]              = activeServerBase;
+  infoDoc["door_timeout_sec"] = (int)(PERINGATAN_PINTU_MS / 1000UL);
+  infoDoc["auto_lock_sec"]    = (int)(AUTO_LOCK_MS / 1000UL);
+  infoDoc["max_pin_attempts"] = MAX_PIN_ATTEMPTS;
+  String infoStr;
+  serializeJson(infoDoc, infoStr);
+  pBleCharacteristic->setValue(infoStr.c_str());
+}
+
 class SmartBoxBleCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* pCharacteristic) override {
     String rxValue = pCharacteristic->getValue().c_str();
@@ -368,9 +478,28 @@ class SmartBoxBleCallbacks : public BLECharacteristicCallbacks {
       String newPass = String((const char*)(doc["pass"] | ""));
       String newCode = String((const char*)(doc["code"] | ""));
       String newKey  = String((const char*)(doc["key"] | ""));
+      String newSrv  = String((const char*)(doc["srv"]  | ""));
 
-      saveDeviceAndWifiToNVS(newSsid, newPass, newCode, newKey);
-      bleWifiUpdatePending = true;
+      saveDeviceAndWifiToNVS(newSsid, newPass, newCode, newKey, newSrv);
+
+      JsonVariant sObj = doc["settings"].isNull() ? doc.as<JsonVariant>() : doc["settings"].as<JsonVariant>();
+      if (!sObj["door_timeout_sec"].isNull() || !sObj["auto_lock_sec"].isNull() || !sObj["max_pin_attempts"].isNull()) {
+        int dSec  = sObj["door_timeout_sec"] | (int)(PERINGATAN_PINTU_MS / 1000UL);
+        int aSec  = sObj["auto_lock_sec"]    | (int)(AUTO_LOCK_MS / 1000UL);
+        int mPin  = sObj["max_pin_attempts"] | MAX_PIN_ATTEMPTS;
+        float tTh = sObj["temp_threshold"]   | TEMP_THRESHOLD;
+        float hTh = sObj["humidity_threshold"] | (sObj["hum_threshold"] | HUM_THRESHOLD);
+        hasInitialSettingsSync = true;
+        applyAndSaveSettingsToNVS(dSec, aSec, mPin, tTh, hTh, true);
+      }
+
+      if (newSsid.length() > 0) {
+        bleWifiUpdatePending = true;
+      } else {
+        tampilPesanSementara("BLE SYNC BERHASIL", activeDeviceCode, 1800);
+        bunyiPendekHingga = millis() + 120UL;
+        lastTelemetry = 0;
+      }
     }
   }
 };
@@ -398,12 +527,7 @@ void initBLEProvisioning() {
   );
   pBleCharacteristic->setCallbacks(new SmartBoxBleCallbacks());
 
-  JsonDocument infoDoc;
-  infoDoc["code"] = activeDeviceCode;
-  infoDoc["ssid"] = activeWifiSsid;
-  String infoStr;
-  serializeJson(infoDoc, infoStr);
-  pBleCharacteristic->setValue(infoStr.c_str());
+  updateBleCharacteristicInfo();
 
   pService->start();
   BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
@@ -458,6 +582,7 @@ void terimaAksesPIN(uint32_t sekarang) {
   salahPIN = 0;
   keypadLockout = false;
   remoteSecurityAlarm = false;
+  alarmBukaPaksa = false;
   alarmGetarHingga = 0;
   gagalMembuka = false;
   pesanErrorHingga = 0;
@@ -478,6 +603,7 @@ void pintuBaruTerbuka(uint32_t sekarang) {
     servoPintu.detach();
     fase = GAGAL_MENUTUP;
     faseDimulaiPada = sekarang;
+    alarmBukaPaksa = false;
     alarmGetarHingga = sekarang + LAMA_ALARM_GETAR_MS;
     logEvent("DOOR_REOPENED_BEFORE_LOCKING");
   } else if (fase == TERKUNCI) {
@@ -486,6 +612,7 @@ void pintuBaruTerbuka(uint32_t sekarang) {
     faseDimulaiPada = sekarang;
     sudahPeringatan = false;
     gerakkanKunci(true, sekarang);
+    alarmBukaPaksa = true;
     alarmGetarHingga = sekarang + LAMA_ALARM_GETAR_MS;
     logEvent("FORCED_OPEN_OR_REED_TAMPER_ALERT");
     if (WiFi.status() != WL_CONNECTED) {
@@ -621,6 +748,8 @@ void prosesPintu(uint32_t sekarang) {
 // 10. KOMUNIKASI HTTP & VERIFIKASI PIN (ONLINE + FALLBACK NVS)
 // ============================================================
 
+void resolveServerAutomatically(bool forceFallback = false);
+
 bool post(const char* endpoint, JsonDocument& doc, JsonDocument& reply, int& status) {
   status = 0;
   if (WiFi.status() != WL_CONNECTED) {
@@ -647,11 +776,19 @@ bool post(const char* endpoint, JsonDocument& doc, JsonDocument& reply, int& sta
   http.end();
 
   if (status <= 0) {
+    Serial.printf("[HTTP] Gagal konek ke %s (error %d)\n", url.c_str(), status);
+    consecutiveHttpFailures++;
+    if (consecutiveHttpFailures >= 3) {
+      consecutiveHttpFailures = 0;
+      resolveServerAutomatically(true);
+    }
     return false;
   }
 
+  consecutiveHttpFailures = 0;
+
   if (deserializeJson(reply, response)) {
-    Serial.printf("[HTTP] JSON invalid, status %d\n", status);
+    Serial.printf("[HTTP] JSON invalid dari %s, status %d\n", url.c_str(), status);
     return false;
   }
 
@@ -723,6 +860,9 @@ void checkPIN(uint32_t sekarang) {
   }
 
   if (status == 403) {
+    if (res["alarm_triggered"] | false) {
+      salahPIN = max((int)salahPIN, MAX_PIN_ATTEMPTS - 1);
+    }
     processWrongPinAttempt(sekarang, false);
     return;
   }
@@ -789,12 +929,93 @@ void cekGetaran(uint32_t sekarang) {
   }
 
   getarTerakhir = sekarang;
+  alarmBukaPaksa = false;
   alarmGetarHingga = sekarang + LAMA_ALARM_GETAR_MS;
   logEvent("VIBRATION_ALERT_SW420");
 
   if (WiFi.status() != WL_CONNECTED) {
     pushOfflineLog("", "OFFLINE_VIBRATION_ALARM", "FAILED", "Sensor getaran SW-420 mendeteksi guncangan saat offline");
   }
+}
+
+bool getActiveBuzzerAlarm(uint32_t sekarang, String& codeOut, String& titleOut, String& descOut) {
+  bool alarmGagalTutup = (fase == GAGAL_MENUTUP);
+  bool isPinLockout    = dalamLockout(sekarang);
+  bool isRemoteAlarm   = remoteSecurityAlarm;
+  bool alarmGetar      = (int32_t)(alarmGetarHingga - sekarang) > 0;
+  bool alarmGagalBuka  = gagalMembuka && (int32_t)(pesanErrorHingga - sekarang) > 0;
+  bool alarmPintu      = (fase == TERBUKA && sudahPeringatan);
+  bool suhuBahaya      = (!std::isnan(suhu) && suhu >= TEMP_THRESHOLD);
+  bool humBahaya       = (!std::isnan(kelembapan) && kelembapan >= HUM_THRESHOLD);
+  if (!suhuBahaya && !humBahaya) {
+    suhuAlarmMuted = false;
+  }
+  bool alarmSuhu       = (suhuBahaya || humBahaya) && !suhuAlarmMuted;
+
+  if (!alarmGetar) {
+    alarmBukaPaksa = false;
+  }
+
+  if (alarmGagalTutup) {
+    codeOut  = "DOOR_CLOSE_FAILED";
+    titleOut = "Buzzer Berbunyi: Gagal Menutup Pintu";
+    descOut  = "Buzzer aktif karena motor servo gagal menutup pintu otomatis (pintu masih terbuka atau terganjal).";
+    return true;
+  }
+  if (isPinLockout) {
+    codeOut  = "FAILED_ACCESS";
+    titleOut = "Buzzer Berbunyi: Salah PIN " + String(max(1, (int)salahPIN)) + "x (Keypad Terkunci)";
+    descOut  = "Buzzer aktif & keypad dikunci 30 detik akibat salah input PIN mencapai batas maksimal.";
+    return true;
+  }
+  if (alarmGetar) {
+    if (alarmBukaPaksa) {
+      codeOut  = "FORCED_OPEN";
+      titleOut = "Buzzer Berbunyi: Pintu Dibuka Paksa!";
+      descOut  = "Buzzer aktif karena sensor pintu mendeteksi pintu dibuka paksa tanpa PIN saat kotak terkunci.";
+    } else {
+      codeOut  = "VIBRATION_ALERT";
+      titleOut = "Buzzer Berbunyi: Sensor Getaran Terpicu";
+      descOut  = "Buzzer aktif karena sensor getaran SW-420 mendeteksi guncangan atau benturan fisik pada kotak.";
+    }
+    return true;
+  }
+  if (alarmGagalBuka) {
+    codeOut  = "DOOR_OPEN_FAILED";
+    titleOut = "Buzzer Berbunyi: Gagal Membuka Pintu";
+    descOut  = "Buzzer aktif karena pintu tidak terbuka setelah servo bergerak. Periksa mekanisme pintu/servo.";
+    return true;
+  }
+  if (alarmPintu) {
+    uint32_t batasDetik = PERINGATAN_PINTU_MS / 1000UL;
+    codeOut  = "FORGOT_CLOSE";
+    titleOut = "Buzzer Berbunyi: Pintu Terbuka > " + String(batasDetik) + " Detik";
+    descOut  = "Buzzer peringatan aktif karena pintu dibiarkan terbuka melewati batas " + String(batasDetik) + " detik (Forget to Close).";
+    return true;
+  }
+  if (alarmSuhu) {
+    codeOut  = "TEMP_WARNING";
+    if (suhuBahaya && humBahaya) {
+      titleOut = "Buzzer Berbunyi: Suhu (" + String(suhu, 1) + "C) & Kelembapan (" + String(kelembapan, 0) + "%) Bahaya";
+    } else if (suhuBahaya) {
+      titleOut = "Buzzer Berbunyi: Suhu Kotak Bahaya (" + String(suhu, 1) + "C)";
+    } else {
+      titleOut = "Buzzer Berbunyi: Kelembapan Kotak Bahaya (" + String(kelembapan, 0) + "%)";
+    }
+    descOut  = "Buzzer aktif karena suhu/kelembapan DHT11 melewati batas aman.";
+    return true;
+  }
+  if (isRemoteAlarm) {
+    codeOut  = "REMOTE_ALARM";
+    titleOut = "Buzzer Berbunyi: Alarm Diaktifkan dari Web";
+    descOut  = "Buzzer aktif karena dinyalakan secara manual oleh Admin dari Web Dashboard.";
+    return true;
+  }
+
+  codeOut  = "";
+  titleOut = "";
+  descOut  = "";
+  return false;
 }
 
 void prosesBuzzer(uint32_t sekarang) {
@@ -804,6 +1025,8 @@ void prosesBuzzer(uint32_t sekarang) {
   bool bipPIN = (int32_t)(bunyiPendekHingga - sekarang) > 0;
   bool alarmPintu = fase == TERBUKA && sudahPeringatan;
   bool alarmGagalBuka = gagalMembuka && (int32_t)(pesanErrorHingga - sekarang) > 0;
+  bool suhuBahaya = (!std::isnan(suhu) && suhu >= TEMP_THRESHOLD) || (!std::isnan(kelembapan) && kelembapan >= HUM_THRESHOLD);
+  bool alarmSuhu = suhuBahaya && !suhuAlarmMuted;
 
   bool bunyi;
   if (alarmGagalTutup)      bunyi = (sekarang % 650UL) < 320UL;
@@ -811,9 +1034,18 @@ void prosesBuzzer(uint32_t sekarang) {
   else if (alarmGetar)      bunyi = (sekarang % 450UL) < 180UL;
   else if (alarmGagalBuka)  bunyi = (sekarang % 600UL) < 250UL;
   else if (alarmPintu)      bunyi = (sekarang % 1000UL) < 200UL;
+  else if (alarmSuhu)       bunyi = (sekarang % 800UL) < 250UL;
   else                      bunyi = bipPIN;
 
   digitalWrite(PIN_BUZZER, bunyi ? HIGH : LOW);
+
+  // Jika status alarm buzzer berubah (mulai bunyi, berganti penyebab, atau berhenti bunyi), segera kirim telemetry!
+  String curCode, curTitle, curDesc;
+  getActiveBuzzerAlarm(sekarang, curCode, curTitle, curDesc);
+  if (curCode != lastReportedBuzzerCode) {
+    lastReportedBuzzerCode = curCode;
+    lastTelemetry = 0;
+  }
 }
 
 void cekDHT(uint32_t sekarang) {
@@ -821,7 +1053,8 @@ void cekDHT(uint32_t sekarang) {
   bacaDHTPada = sekarang;
   float t = dht.readTemperature();
   float h = dht.readHumidity();
-  if (!std::isnan(t) && !std::isnan(h)) {
+  // Abaikan frame kosong [0,0,0,0,0] (0.0C & 0%) yang lolos checksum DHT11 saat glitch pembacaan
+  if (!std::isnan(t) && !std::isnan(h) && t > 0.5f && h > 1.0f && t <= 80.0f && h <= 100.0f) {
     suhu = t;
     kelembapan = h;
   }
@@ -888,9 +1121,54 @@ void perbaruiLCD(uint32_t sekarang) {
 // 12. WIFI & TELEMETRY / REMOTE COMMANDS
 // ============================================================
 
+void resolveServerAutomatically(bool forceFallback) {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  // Jika sudah ada URL server di NVS (mis. dari BLE) dan bukan karena gagal HTTP beruntun, gunakan URL tersebut dulu
+  if (!forceFallback) {
+    prefs.begin("smartbox_cfg", true);
+    String savedSrv = prefs.getString("srv", "");
+    prefs.end();
+    if (savedSrv.length() > 0) {
+      activeServerBase = savedSrv;
+      Serial.printf("[SERVER] Menggunakan URL Server dari NVS/BLE: %s\n", activeServerBase.c_str());
+      return;
+    }
+  }
+
+  if (!mdnsStarted) {
+    mdnsStarted = MDNS.begin("smartbox-v3");
+  }
+
+  // 1. Cari IP laptop terbaru secara otomatis via mDNS (LAPTOP-F425032Q.local)
+  IPAddress serverIp = MDNS.queryHost(LAPTOP_HOSTNAME, 1500);
+  if (serverIp != INADDR_NONE && serverIp[0] != 0) {
+    activeServerBase = "http://" + serverIp.toString() + "/secure-box";
+    Serial.printf("[mDNS] IP %s.local ditemukan: %s\n", LAPTOP_HOSTNAME, activeServerBase.c_str());
+    return;
+  }
+
+  // 2. Fallback cerdas berdasarkan subnet Wi-Fi saat ini jika mDNS diblokir hotspot
+  IPAddress myIp = WiFi.localIP();
+  if (myIp[0] == 10 && myIp[1] == 227 && myIp[2] == 161) {
+    activeServerBase = "http://10.227.161.71/secure-box";
+  } else if (myIp[0] == 192 && myIp[1] == 168 && myIp[2] == 100) {
+    activeServerBase = "http://192.168.100.33/secure-box";
+  } else if (myIp[0] == 192 && myIp[1] == 168 && myIp[2] == 137) {
+    activeServerBase = "http://192.168.137.1/secure-box";
+  } else if (myIp[0] == 172 && myIp[1] == 20 && myIp[2] == 10) {
+    activeServerBase = "http://172.20.10.2/secure-box";
+  }
+  Serial.printf("[SERVER] Fallback URL sesuai subnet (%s): %s\n", myIp.toString().c_str(), activeServerBase.c_str());
+}
+
 void updateWiFi(uint32_t sekarang) {
+  static bool wasConnected = false;
+
   if (bleWifiUpdatePending) {
     bleWifiUpdatePending = false;
+    wasConnected = false;
+    mdnsStarted = false;
     tampilPesanSementara("BLE WIFI SAVED!", activeWifiSsid, 2200);
     bunyiPendekHingga = sekarang + 200UL;
     Serial.printf("[WIFI] Menyambungkan ke Wi-Fi baru dari BLE: %s\n", activeWifiSsid.c_str());
@@ -900,11 +1178,20 @@ void updateWiFi(uint32_t sekarang) {
     return;
   }
 
-  if (WiFi.status() == WL_CONNECTED) return;
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!wasConnected) {
+      wasConnected = true;
+      Serial.printf("[WIFI] Terhubung! IP ESP32: %s\n", WiFi.localIP().toString().c_str());
+      resolveServerAutomatically();
+    }
+    return;
+  }
+
+  wasConnected = false;
   if ((uint32_t)(sekarang - lastWiFi) < WIFI_RETRY_MS) return;
   lastWiFi = sekarang;
 
-  Serial.printf("[WIFI] Menghubungkan ulang ke NVS SSID: %s...\n", activeWifiSsid.c_str());
+  Serial.printf("[WIFI] Menghubungkan ulang ke SSID: %s...\n", activeWifiSsid.c_str());
   WiFi.disconnect();
   WiFi.begin(activeWifiSsid.c_str(), activeWifiPass.c_str());
 }
@@ -919,14 +1206,22 @@ void sendTelemetry(uint32_t sekarang) {
 
   bool vibAlarmAktif = (int32_t)(alarmGetarHingga - sekarang) > 0;
   bool isLocked      = (fase == TERKUNCI) && !kunciTerbuka;
+  bool isDoorOpen    = pintuTerbuka || (fase == TERBUKA || fase == SEDANG_MEMBUKA || fase == MENUNGGU_BUKA);
+
+  String buzzerCode, buzzerTitle, buzzerDesc;
+  bool buzzerAlarmAktif = getActiveBuzzerAlarm(sekarang, buzzerCode, buzzerTitle, buzzerDesc);
 
   req["locked"]          = isLocked;
-  req["door_closed"]     = !pintuTerbuka;
+  req["door_closed"]     = !isDoorOpen;
   req["door_alarm"]      = (fase == TERBUKA && sudahPeringatan) || (fase == GAGAL_MENUTUP);
   req["vibration_alarm"] = vibAlarmAktif;
   req["auto_closed"]     = autoClosedReportPending;
   req["security_alarm"]  = keypadLockout || remoteSecurityAlarm || vibAlarmAktif;
-  req["door_open_sec"]   = (pintuTerbuka && mulaiSesiBukaPada > 0) ? (int)((sekarang - mulaiSesiBukaPada) / 1000UL) : 0;
+  req["buzzer_active"]   = buzzerAlarmAktif;
+  req["buzzer_code"]     = buzzerCode;
+  req["buzzer_title"]    = buzzerTitle;
+  req["buzzer_reason"]   = buzzerDesc;
+  req["door_open_sec"]   = (isDoorOpen && mulaiSesiBukaPada > 0) ? (int)((sekarang - mulaiSesiBukaPada) / 1000UL) : 0;
 
   if (std::isnan(suhu)) req["temperature"] = nullptr;
   else req["temperature"] = suhu;
@@ -969,13 +1264,30 @@ void sendTelemetry(uint32_t sekarang) {
   autoClosedReportPending = false;
   offlineLogCount = 0;
 
+  // Sinkronisasi kredensial perangkat jika Admin mengubah DEVICE_CODE atau API_KEY di Web Pengaturan
+  JsonVariant creds = res["device_credentials"];
+  if (!creds.isNull()) {
+    String srvCode = String((const char*)(creds["device_code"] | ""));
+    String srvKey  = String((const char*)(creds["api_key"] | ""));
+    srvCode.trim();
+    srvKey.trim();
+    if ((srvCode.length() > 0 && srvCode != activeDeviceCode) ||
+        (srvKey.length() > 0 && srvKey != activeApiKey)) {
+      Serial.printf("[CREDENTIALS] Sinkron kode/key baru dari Web: %s\n", srvCode.c_str());
+      saveDeviceAndWifiToNVS("", "", srvCode, srvKey, "");
+      tampilPesanSementara("SYNC KREDENSIAL", activeDeviceCode, 1500);
+    }
+  }
+
+  // Sinkronisasi pengaturan alarm, auto-lock, dan sensor dari Web Pengaturan
   JsonVariant settings = res["settings"];
   if (!settings.isNull()) {
-    int dSec = settings["door_timeout_sec"] | 30;
-    int mPin = settings["max_pin_attempts"] | 3;
-    PERINGATAN_PINTU_MS = (uint32_t)max(5, dSec) * 1000UL;
-    TUTUP_OTOMATIS_MS   = max((uint32_t)60000UL, PERINGATAN_PINTU_MS + 30000UL);
-    MAX_PIN_ATTEMPTS    = max(1, mPin);
+    int dSec  = settings["door_timeout_sec"] | 30;
+    int aSec  = settings["auto_lock_sec"]    | 10;
+    int mPin  = settings["max_pin_attempts"] | 3;
+    float tTh = settings["temp_threshold"]   | 35.0f;
+    float hTh = settings["hum_threshold"]    | (settings["humidity_threshold"] | 80.0f);
+    applyAndSaveSettingsToNVS(dSec, aSec, mPin, tTh, hTh, true);
   }
 
   JsonVariant pinsVar = res["offline_pins"];
@@ -1006,17 +1318,23 @@ void sendTelemetry(uint32_t sekarang) {
   String message = "";
 
   if (type == "LOCK") {
-    if (fase == TERKUNCI) {
-      gerakkanKunci(false, sekarang);
-      success = true;
-      message = "Kotak sudah terkunci";
-    } else {
-      mulaiMenutup(sekarang, false);
-      success = true;
-      message = "Menutup pintu & mengunci kotak";
-    }
+    tampilPesanSementara("REMOTE LOCK", "TUTUP & KUNCI...", 1800);
+    bunyiPendekHingga = sekarang + 150UL;
+    fase = SEDANG_MENUTUP;
+    faseDimulaiPada = sekarang;
+    sudahPeringatan = false;
+    sedangAutoCloseTimeout = false;
+    gagalMembuka = false;
+    pesanErrorHingga = 0;
+    if (!kunciTerbuka) gerakkanKunci(true, sekarang);
+    gerakkanPintu(false, sekarang);
+    logEvent("REMOTE_WEB_CLOSE_AND_LOCK_STARTED");
+    success = true;
+    message = "Servo menutup pintu & mengunci kotak";
   } else if (type == "EMERGENCY_UNLOCK") {
+    bool keepRemoteAlarm = remoteSecurityAlarm;
     terimaAksesPIN(sekarang);
+    remoteSecurityAlarm = keepRemoteAlarm;
     tampilPesanSementara("EMERGENCY UNLOCK", "BY ADMIN WEB", 2000);
     success = true;
     message = "Emergency Unlock: kunci & pintu dibuka";
@@ -1028,10 +1346,13 @@ void sendTelemetry(uint32_t sekarang) {
   } else if (type == "ALARM_OFF") {
     remoteSecurityAlarm = false;
     keypadLockout = false;
+    alarmBukaPaksa = false;
+    suhuAlarmMuted = true;
     salahPIN = 0;
     alarmGetarHingga = 0;
     sudahPeringatan = false;
     gagalMembuka = false;
+    pesanErrorHingga = 0;
     tampilPesanSementara("ALARM RESET", "BY ADMIN WEB", 1500);
     success = true;
     message = "Alarm & lockout direset";

@@ -733,11 +733,29 @@ void sendTelemetry() {
 
     addCredentials(req);
 
+    bool buzzerActive = (doorAlarm || securityAlarm);
+    String buzzerCode = "";
+    String buzzerTitle = "";
+    String buzzerReason = "";
+    if (securityAlarm) {
+        buzzerCode   = "FAILED_ACCESS";
+        buzzerTitle  = "Buzzer Berbunyi: Salah PIN Berulang (Keypad Terkunci)";
+        buzzerReason = "Buzzer aktif akibat kesalahan input PIN berturut-turut atau alarm keamanan aktif.";
+    } else if (doorAlarm) {
+        buzzerCode   = "FORGOT_CLOSE";
+        buzzerTitle  = "Buzzer Berbunyi: Pintu Terbuka Terlalu Lama";
+        buzzerReason = "Buzzer peringatan aktif karena pintu dibiarkan terbuka melewati batas waktu.";
+    }
+
     req["locked"]         = locked;
     req["door_closed"]    = doorClosed;
     req["door_alarm"]     = doorAlarm;
     req["auto_closed"]    = autoClosedReportPending;
     req["security_alarm"] = securityAlarm;
+    req["buzzer_active"]  = buzzerActive;
+    req["buzzer_code"]    = buzzerCode;
+    req["buzzer_title"]   = buzzerTitle;
+    req["buzzer_reason"]  = buzzerReason;
     req["door_open_sec"]  = (!doorClosed && doorOpenedAt > 0) ? (int)((millis() - doorOpenedAt) / 1000) : 0;
 
     if (isnan(temp)) req["temperature"] = nullptr;
@@ -788,12 +806,21 @@ void sendTelemetry() {
     // Update pengaturan dari Web Dashboard.
     JsonVariant settings = res["settings"];
     if (!settings.isNull()) {
-        int dSec = settings["door_timeout_sec"] | 30;
-        int aSec = settings["auto_lock_sec"] | 10;
-        int mPin = settings["max_pin_attempts"] | 3;
-        DOOR_ALARM_MS    = (unsigned long)max(5, dSec) * 1000UL;
-        AUTO_LOCK_MS     = (unsigned long)max(3, aSec) * 1000UL;
-        MAX_PIN_ATTEMPTS = max(1, mPin);
+        static bool firstSyncDone = false;
+        int dSec = max(5, (int)(settings["door_timeout_sec"] | 30));
+        int aSec = max(3, (int)(settings["auto_lock_sec"] | 10));
+        int mPin = max(1, (int)(settings["max_pin_attempts"] | 3));
+        unsigned long newDoorMs = (unsigned long)dSec * 1000UL;
+        unsigned long newAutoMs = (unsigned long)aSec * 1000UL;
+        bool changed = (newDoorMs != DOOR_ALARM_MS) || (newAutoMs != AUTO_LOCK_MS) || (mPin != MAX_PIN_ATTEMPTS);
+        DOOR_ALARM_MS    = newDoorMs;
+        AUTO_LOCK_MS     = newAutoMs;
+        MAX_PIN_ATTEMPTS = mPin;
+        if (changed && firstSyncDone) {
+            Serial.printf("[SETTINGS] Sinkron Web -> Door: %ds, AutoLock: %ds, MaxPIN: %dx\n", dSec, aSec, mPin);
+            displayMsg("SYNC PENGATURAN", "Door:" + String(dSec) + "s Lock:" + String(aSec) + "s", 1500);
+        }
+        firstSyncDone = true;
     }
 
     // Simpan daftar hash PIN dari server ke NVS untuk mode Offline.
@@ -830,8 +857,14 @@ void sendTelemetry() {
     String message = "";
 
     if (type == "LOCK") {
-        success = lockBox("REMOTE");
-        message = success ? "Servo LOCK diperintahkan" : "Pintu masih terbuka";
+        if (!doorClosed) {
+            autoCloseBox();
+            success = true;
+            message = "Servo menutup pintu & mengunci kotak";
+        } else {
+            success = lockBox("REMOTE");
+            message = success ? "Servo LOCK diperintahkan" : "Gagal mengunci";
+        }
     } else if (type == "EMERGENCY_UNLOCK") {
         unlockBox("EMERGENCY");
         displayMsg("EMERGENCY UNLOCK", "BY ADMIN WEB", 2000);

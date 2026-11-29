@@ -293,6 +293,17 @@ $currentUser = require_login();
             </div>
           </div>
 
+          <div>
+            <label class="text-xs font-medium text-on-surface-variant block mb-1">URL Web Server untuk ESP32 (IP LAN Laptop/Server)</label>
+            <input
+              type="text"
+              id="bleServerUrlInput"
+              value="<?= htmlspecialchars(detect_lan_server_base_url()) ?>"
+              placeholder="http://192.168.x.x/secure-box"
+              class="w-full px-3.5 py-2 rounded-xl bg-surface-container-low border border-outline-variant/40 text-xs font-mono text-on-surface"
+            />
+          </div>
+
           <button
             type="button"
             onclick="sendWifiViaBle()"
@@ -553,6 +564,7 @@ $currentUser = require_login();
 
       const ssid = document.getElementById('bleWifiSsidInput').value.trim();
       const pass = document.getElementById('bleWifiPassInput').value;
+      const srv  = document.getElementById('bleServerUrlInput')?.value.trim() || '';
       const rawCode = document.getElementById('pairDevCodeInput').value.trim() || 'BOX-01';
       const codeOnly = rawCode.split('|')[0].trim().toUpperCase();
 
@@ -568,6 +580,9 @@ $currentUser = require_login();
       };
       if (claimedApiKey) {
         payloadObj.key = claimedApiKey;
+      }
+      if (srv) {
+        payloadObj.srv = srv;
       }
 
       try {

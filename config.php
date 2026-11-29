@@ -170,6 +170,19 @@ function ensure_schema(PDO $pdo): void {
         $pdo->exec("ALTER TABLE devices ADD COLUMN last_vibration_at DATETIME NULL AFTER vibration_alarm");
     }
 
+    // 4B. Pastikan kolom prev_code & prev_api_key ada agar perubahan kode/API key di Web tetap bisa disinkronkan ke ESP32
+    $hasPrevCodeCol = (bool)$pdo->query("SHOW COLUMNS FROM devices LIKE 'prev_code'")->fetchColumn();
+    if (!$hasPrevCodeCol) {
+        $pdo->exec("ALTER TABLE devices ADD COLUMN prev_code VARCHAR(40) NULL AFTER api_key_hash");
+        $pdo->exec("ALTER TABLE devices ADD COLUMN prev_api_key VARCHAR(128) NULL AFTER prev_code");
+    }
+
+    // 4C. Pastikan kolom env_alarm_muted ada untuk menyimpan status mute saat alarm suhu/kelembapan dimatikan manual oleh Admin
+    $hasEnvMutedCol = (bool)$pdo->query("SHOW COLUMNS FROM devices LIKE 'env_alarm_muted'")->fetchColumn();
+    if (!$hasEnvMutedCol) {
+        $pdo->exec("ALTER TABLE devices ADD COLUMN env_alarm_muted TINYINT(1) NOT NULL DEFAULT 0 AFTER security_alarm");
+    }
+
     // 5. Pastikan kolom alert_type di tabel alerts mendukung VIBRATION_ALERT
     $pdo->exec("ALTER TABLE alerts MODIFY COLUMN alert_type VARCHAR(40) NOT NULL");
 
@@ -243,10 +256,67 @@ function compute_offline_pin_sha256(string $pin): string {
 }
 
 /**
+ * Detect the LAN base URL of this PHP server so ESP32 can reach it over Wi-Fi (never localhost/127.0.0.1)
+ */
+function detect_lan_server_base_url(): string {
+    $host = (string)($_SERVER['HTTP_HOST'] ?? 'localhost');
+    $hostOnly = preg_replace('/:\d+$/', '', $host);
+    $port = '';
+    if (preg_match('/(:(\d+))$/', $host, $m) && $m[2] !== '80') {
+        $port = $m[1];
+    }
+
+    $scriptName = str_replace('\\', '/', (string)($_SERVER['SCRIPT_NAME'] ?? '/secure-box/index.php'));
+    $baseDir = rtrim(dirname($scriptName), '/');
+    if ( basename($baseDir) === 'api' ) {
+        $baseDir = rtrim(dirname($baseDir), '/');
+    }
+
+    if (!in_array(strtolower($hostOnly), ['localhost', '127.0.0.1', '::1', '[::1]'], true)) {
+        return 'http://' . $hostOnly . $port . $baseDir;
+    }
+
+    $lanIp = '';
+    if (function_exists('stream_socket_client') && function_exists('stream_socket_get_name')) {
+        $sock = @stream_socket_client('udp://8.8.8.8:53', $errno, $errstr, 0.2);
+        if (is_resource($sock)) {
+            $localName = @stream_socket_get_name($sock, false);
+            @fclose($sock);
+            if (is_string($localName) && preg_match('/^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/', $localName, $ipMatch)) {
+                if ($ipMatch[1] !== '127.0.0.1' && $ipMatch[1] !== '0.0.0.0') {
+                    $lanIp = $ipMatch[1];
+                }
+            }
+        }
+    }
+
+    if ($lanIp === '') {
+        $ips = @gethostbynamel((string)@gethostname());
+        if (is_array($ips)) {
+            foreach ($ips as $candidate) {
+                if (preg_match('/^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/', $candidate) && !str_ends_with($candidate, '.1')) {
+                    $lanIp = $candidate;
+                    break;
+                }
+            }
+            if ($lanIp === '' && !empty($ips[0]) && $ips[0] !== '127.0.0.1') {
+                $lanIp = $ips[0];
+            }
+        }
+    }
+
+    if ($lanIp === '') {
+        $lanIp = '192.168.100.33';
+    }
+
+    return 'http://' . $lanIp . $port . $baseDir;
+}
+
+/**
  * Authenticate ESP32 request using device_code and api_key
  */
 function device_auth(array $in): array {
-    $code = trim((string)($in['device_code'] ?? ($_SERVER['HTTP_X_DEVICE_CODE'] ?? '')));
+    $code = strtoupper(trim((string)($in['device_code'] ?? ($_SERVER['HTTP_X_DEVICE_CODE'] ?? ''))));
     $key  = trim((string)($in['api_key'] ?? ($_SERVER['HTTP_X_API_KEY'] ?? '')));
 
     if ($code === '' || $key === '') {
@@ -257,9 +327,18 @@ function device_auth(array $in): array {
         ], 401);
     }
 
-    $st = db()->prepare('SELECT * FROM devices WHERE code = ? LIMIT 1');
+    $pdo = db();
+    $st = $pdo->prepare('SELECT * FROM devices WHERE code = ? LIMIT 1');
     $st->execute([$code]);
     $device = $st->fetch();
+
+    $matchedViaPrevCode = false;
+    if (!$device) {
+        $stPrev = $pdo->prepare('SELECT * FROM devices WHERE prev_code = ? LIMIT 1');
+        $stPrev->execute([$code]);
+        $device = $stPrev->fetch();
+        $matchedViaPrevCode = (bool)$device;
+    }
 
     if (!$device) {
         json_out([
@@ -271,13 +350,22 @@ function device_auth(array $in): array {
 
     $hashMatch = hash_equals((string)$device['api_key_hash'], hash('sha256', $key));
     $rawMatch  = ($device['api_key'] !== '' && hash_equals((string)$device['api_key'], $key));
+    $prevKeyMatch = (!empty($device['prev_api_key']) && hash_equals((string)$device['prev_api_key'], $key));
 
-    if (!$hashMatch && !$rawMatch) {
+    if (!$hashMatch && !$rawMatch && !$prevKeyMatch) {
         json_out([
             'ok'             => false,
             'device_matched' => false,
             'error'          => 'DEVICE_API_KEY tidak cocok dengan Web Server'
         ], 401);
+    }
+
+    // Jika ESP32 sudah menggunakan code & api_key terbaru, bersihkan prev_code & prev_api_key
+    if (!$matchedViaPrevCode && ($hashMatch || $rawMatch) && (!empty($device['prev_code']) || !empty($device['prev_api_key']))) {
+        $pdo->prepare('UPDATE devices SET prev_code = NULL, prev_api_key = NULL WHERE id = ?')
+            ->execute([(int)$device['id']]);
+        $device['prev_code'] = null;
+        $device['prev_api_key'] = null;
     }
 
     return $device;

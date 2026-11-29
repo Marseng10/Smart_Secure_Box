@@ -330,11 +330,10 @@ switch ($action) {
     case 'ALARM_OFF':
         $reason = trim((string)($in['reason'] ?? ''));
 
-        if ($action === 'LOCK' && $isOnline && (int)$ctx['door_closed'] !== 1) {
-            json_out([
-                'ok'    => false,
-                'error' => 'Pintu fisik masih terbuka! Tutup pintu kotak terlebih dahulu sebelum mengunci.'
-            ], 409);
+        if ($action === 'LOCK' && $reason === '') {
+            $reason = ((int)$ctx['door_closed'] !== 1)
+                ? 'Tutup pintu & kunci box dari Web Dashboard'
+                : 'Kunci box dari Web Dashboard';
         }
 
         if ($action === 'EMERGENCY_UNLOCK' && $reason === '') {
@@ -355,14 +354,10 @@ switch ($action) {
         $cmdId = (int)$pdo->lastInsertId();
 
         if ($action === 'EMERGENCY_UNLOCK') {
+            // Emergency Unlock membuka pintu & mereset lockout PIN, namun TIDAK mematikan alarm suhu/kelembapan (env_alarm_muted tetap)
             $pdo->prepare('UPDATE devices SET security_alarm = 0 WHERE id = ?')->execute([$deviceId]);
             $pdo->prepare('UPDATE pin_attempts SET failures = 0, blocked_until = NULL WHERE device_id = ?')->execute([$deviceId]);
-            trigger_alert(
-                $deviceId,
-                'EMERGENCY_OVERRIDE',
-                "Emergency Access Diaktifkan ({$ctx['code']})",
-                "Admin ({$user['username']}) membuka paksa kunci {$ctx['code']} via Emergency Access. Alasan: {$reason}"
-            );
+            resolve_alerts($deviceId, 'FAILED_ACCESS');
             log_event(
                 $deviceId,
                 $userId,
@@ -372,8 +367,25 @@ switch ($action) {
                 "Emergency Access (#{$cmdId}): {$reason}",
                 'EMERGENCY'
             );
+        } elseif ($action === 'ALARM_ON') {
+            $pdo->prepare('UPDATE devices SET security_alarm = 1, env_alarm_muted = 0 WHERE id = ?')->execute([$deviceId]);
+            trigger_alert(
+                $deviceId,
+                'REMOTE_ALARM',
+                "Buzzer Berbunyi: Alarm Diaktifkan dari Web ({$ctx['code']})",
+                "Buzzer diaktifkan secara manual oleh Admin ({$user['username']}) melalui Web Dashboard."
+            );
+            log_event(
+                $deviceId,
+                $userId,
+                (string)$user['username'],
+                'REMOTE_ALARM_ON',
+                'INFO',
+                "Perintah ALARM_ON (#{$cmdId}) dikirim ke {$ctx['code']}",
+                'REMOTE'
+            );
         } elseif ($action === 'ALARM_OFF') {
-            $pdo->prepare('UPDATE devices SET security_alarm = 0, door_alarm = 0, vibration_alarm = 0 WHERE id = ?')->execute([$deviceId]);
+            $pdo->prepare('UPDATE devices SET security_alarm = 0, door_alarm = 0, vibration_alarm = 0, env_alarm_muted = 1 WHERE id = ?')->execute([$deviceId]);
             $pdo->prepare('UPDATE pin_attempts SET failures = 0, blocked_until = NULL WHERE device_id = ?')->execute([$deviceId]);
             resolve_alerts($deviceId);
             log_event(
@@ -383,6 +395,18 @@ switch ($action) {
                 'ALARM_RESET',
                 'SUCCESS',
                 "Admin mematikan buzzer & mereset lockout keamanan (#{$cmdId})",
+                'REMOTE'
+            );
+        } elseif ($action === 'LOCK') {
+            $pdo->prepare('UPDATE devices SET door_alarm = 0 WHERE id = ?')->execute([$deviceId]);
+            resolve_alerts($deviceId, 'FORGOT_CLOSE');
+            log_event(
+                $deviceId,
+                $userId,
+                (string)$user['username'],
+                'REMOTE_LOCK',
+                'INFO',
+                "Perintah Tutup Pintu & Kunci Box (#{$cmdId}) dikirim ke {$ctx['code']}",
                 'REMOTE'
             );
         } else {
@@ -397,11 +421,15 @@ switch ($action) {
             );
         }
 
+        $msgOut = ($action === 'LOCK')
+            ? "Perintah Tutup Pintu & Kunci Box berhasil dikirim ke {$ctx['code']}!"
+            : "Perintah {$action} berhasil dikirim ke {$ctx['code']}!";
+
         json_out([
             'ok'         => true,
             'command_id' => $cmdId,
             'status'     => 'PENDING',
-            'message'    => "Perintah {$action} berhasil dikirim ke {$ctx['code']}!"
+            'message'    => $msgOut
         ]);
 
     // ---------------------------------------------------------------------
@@ -414,14 +442,18 @@ switch ($action) {
 
         $remActive = (int)$pdo->query("SELECT COUNT(*) FROM alerts WHERE device_id = {$deviceId} AND status = 'ACTIVE'")->fetchColumn();
         if ($remActive === 0) {
-            $pdo->prepare('UPDATE devices SET security_alarm = 0, door_alarm = 0, vibration_alarm = 0 WHERE id = ?')->execute([$deviceId]);
+            $pdo->prepare('UPDATE devices SET security_alarm = 0, door_alarm = 0, vibration_alarm = 0, env_alarm_muted = 1 WHERE id = ?')->execute([$deviceId]);
             $pdo->prepare('UPDATE pin_attempts SET failures = 0, blocked_until = NULL WHERE device_id = ?')->execute([$deviceId]);
+            $pdo->prepare(
+                "INSERT INTO commands (device_id, command_type, status, requested_by, reason)
+                 VALUES (?, 'ALARM_OFF', 'PENDING', ?, 'Matikan buzzer alarm dari notifikasi')"
+            )->execute([$deviceId, $userId]);
         }
-        json_out(['ok' => true, 'message' => 'Peringatan keamanan ditandai selesai.']);
+        json_out(['ok' => true, 'message' => 'Alarm buzzer dimatikan & peringatan ditandai selesai.']);
 
     case 'RESOLVE_ALL_ALERTS':
         resolve_alerts($deviceId);
-        $pdo->prepare('UPDATE devices SET security_alarm = 0, door_alarm = 0, vibration_alarm = 0 WHERE id = ?')->execute([$deviceId]);
+        $pdo->prepare('UPDATE devices SET security_alarm = 0, door_alarm = 0, vibration_alarm = 0, env_alarm_muted = 1 WHERE id = ?')->execute([$deviceId]);
         $pdo->prepare('UPDATE pin_attempts SET failures = 0, blocked_until = NULL WHERE device_id = ?')->execute([$deviceId]);
 
         $pdo->prepare(
@@ -634,23 +666,33 @@ switch ($action) {
             json_out(['ok' => false, 'error' => 'DEVICE_CODE dan DEVICE_API_KEY tidak boleh kosong.'], 422);
         }
 
+        $oldCode   = strtoupper(trim((string)$ctx['code']));
+        $oldApiKey = trim((string)$ctx['api_key']);
+        $prevCode  = ($devCode !== $oldCode) ? $oldCode : ($ctx['prev_code'] ?? null);
+        $prevKey   = ($newApiKey !== $oldApiKey) ? $oldApiKey : ($ctx['prev_api_key'] ?? null);
+
         $pdo->prepare(
             'UPDATE devices
              SET code = ?,
                  name = ?,
                  api_key = ?,
                  api_key_hash = ?,
+                 prev_code = ?,
+                 prev_api_key = ?,
                  door_timeout_sec = ?,
                  auto_lock_sec = ?,
                  max_pin_attempts = ?,
                  temp_threshold = ?,
-                 humidity_threshold = ?
+                 humidity_threshold = ?,
+                 env_alarm_muted = 0
              WHERE id = ?'
         )->execute([
             $devCode,
             $devName ?: 'Smart Secure Storage Box',
             $newApiKey,
             hash('sha256', $newApiKey),
+            $prevCode,
+            $prevKey,
             $doorTimeoutSec,
             $autoLockSec,
             $maxPinAttempts,

@@ -71,6 +71,22 @@ $attStmt = $pdo->prepare(
 $attStmt->execute([$deviceId]);
 $pinLockout = $attStmt->fetch() ?: ['failures' => 0, 'is_blocked' => 0, 'remaining_sec' => 0];
 
+// Bersihkan alert non-buzzer (seperti EMERGENCY_OVERRIDE lama) agar tidak pernah tampil di notifikasi buzzer
+$pdo->prepare("DELETE FROM alerts WHERE device_id = ? AND alert_type = 'EMERGENCY_OVERRIDE'")
+    ->execute([$deviceId]);
+
+// Pastikan alert lama yang buzzernya sudah berhenti berbunyi otomatis ditandai selesai
+$isBuzzerActive = $isOnline && (
+    (int)$ctx['door_alarm'] === 1 ||
+    (int)($ctx['vibration_alarm'] ?? 0) === 1 ||
+    (int)$ctx['security_alarm'] === 1
+);
+
+if (!$isBuzzerActive) {
+    $pdo->prepare("UPDATE alerts SET status = 'RESOLVED', resolved_at = NOW() WHERE device_id = ? AND status = 'ACTIVE'")
+        ->execute([$deviceId]);
+}
+
 // Peringatan keamanan & sensor untuk device ini
 $alertsStmt = $pdo->prepare(
     'SELECT id, alert_type, title, description, status, created_at, resolved_at
@@ -151,6 +167,7 @@ $deviceOut = [
     'vibration_alarm'    => $isOnline ? (bool)($ctx['vibration_alarm'] ?? false) : false,
     'last_vibration_at'  => $ctx['last_vibration_at'] ?? null,
     'security_alarm'     => $isOnline ? (bool)$ctx['security_alarm'] : false,
+    'buzzer_active'      => $isBuzzerActive,
     'temperature'        => ($isOnline && $ctx['temperature'] !== null) ? (float)$ctx['temperature'] : null,
     'humidity'           => ($isOnline && $ctx['humidity'] !== null) ? (float)$ctx['humidity'] : null,
     'rssi'               => ($isOnline && $ctx['rssi'] !== null) ? (int)$ctx['rssi'] : null,

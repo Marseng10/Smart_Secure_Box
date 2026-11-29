@@ -109,8 +109,8 @@ if ($fail >= $maxAttempts) {
     trigger_alert(
         $deviceId,
         'FAILED_ACCESS',
-        "PIN Salah {$fail}x Berturut-turut ({$dev['code']})",
-        "Terdeteksi {$fail} kali kesalahan input PIN berturut-turut pada Keypad {$dev['code']}. Buzzer peringatan & lockout 30 detik diaktifkan."
+        "Buzzer Berbunyi: Salah PIN {$fail}x (Keypad Terkunci)",
+        "Buzzer aktif & keypad {$dev['code']} dikunci 30 detik akibat salah input PIN {$fail} kali berturut-turut."
     );
 
     log_event(
