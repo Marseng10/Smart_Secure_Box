@@ -1,6 +1,8 @@
 # Smart Secure Storage Box — IoT Application & Hardware System
+# Tema Proyek : Smart Secure Box
+# Nama Anggota : Karina Sulistya Dewi (123240227), Lathiva Safina Almasea (123240226), Faiz Maulana Budiaji( 123240249), M.Ahsan R.S (123240246)
 
-**Smart Secure Storage Box** adalah aplikasi dan perangkat penyimpanan pintar berbasis Internet of Things (IoT) yang dirancang untuk meningkatkan keamanan barang melalui sistem autentikasi PIN 6-digit, pengaturan hak akses berbasis peran (**Admin & User**), monitoring sensor (**Door Sensor & DHT11**), serta pengendalian jarak jauh (**HTTP/HTTPS API & MQTT**).
+**Smart Secure Storage Box** adalah aplikasi dan perangkat penyimpanan pintar berbasis Internet of Things (IoT) yang dirancang untuk meningkatkan keamanan barang melalui sistem autentikasi PIN 6-digit, pengaturan hak akses berbasis peran (**Admin & User**), monitoring sensor (**Door Sensor & DHT11**), serta pengendalian jarak jauh (**HTTP/HTTPS API**).
 
 ---
 
